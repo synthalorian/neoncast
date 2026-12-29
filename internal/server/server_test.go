@@ -3,11 +3,13 @@ package server
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -851,5 +853,133 @@ func TestAdminDashboardRedirect(t *testing.T) {
 	location := rec.Header().Get("Location")
 	if location != "/admin" {
 		t.Errorf("expected redirect to /admin, got %s", location)
+	}
+}
+
+func performMultipartUpload(t *testing.T, srv *Server, filename, content string) (int, models.Episode) {
+	t.Helper()
+	var b bytes.Buffer
+	mw := multipart.NewWriter(&b)
+	part, err := mw.CreateFormFile("file", filename)
+	if err != nil {
+		t.Fatalf("create form file: %v", err)
+	}
+	if _, err := io.WriteString(part, content); err != nil {
+		t.Fatalf("write form file: %v", err)
+	}
+	if err := mw.Close(); err != nil {
+		t.Fatalf("close writer: %v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/api/upload", &b)
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	rec := httptest.NewRecorder()
+	srv.echo.ServeHTTP(rec, req)
+
+	var ep models.Episode
+	if rec.Code == http.StatusCreated {
+		if err := json.Unmarshal(rec.Body.Bytes(), &ep); err != nil {
+			t.Fatalf("decode upload response: %v", err)
+		}
+	}
+	return rec.Code, ep
+}
+
+func TestUploadSameFilenameMultipleTimes(t *testing.T) {
+	contentDir := t.TempDir()
+	cfg := config.Config{
+		Port:        "8080",
+		StaticPath:  t.TempDir(),
+		ContentPath: contentDir,
+		BaseURL:     "https://podcast.example.com/",
+	}
+	st := store.New(t.TempDir())
+	srv := New(cfg, st, nil, nil)
+
+	bodies := []string{
+		"first upload audio content",
+		"second upload audio content with different length",
+		"third upload audio content with yet another length here",
+	}
+	byURL := make(map[string]string)
+	seenGUID := make(map[string]bool)
+	for _, body := range bodies {
+		code, ep := performMultipartUpload(t, srv, "episode.mp3", body)
+		if code != http.StatusCreated {
+			t.Fatalf("expected status 201, got %d", code)
+		}
+		if seenGUID[ep.GUID] {
+			t.Errorf("duplicate GUID %s", ep.GUID)
+		}
+		seenGUID[ep.GUID] = true
+		if _, exists := byURL[ep.FileURL]; exists {
+			t.Errorf("duplicate FileURL %s", ep.FileURL)
+		}
+		if !strings.HasPrefix(ep.FileURL, "https://podcast.example.com/episodes/") {
+			t.Errorf("unexpected FileURL prefix: %s", ep.FileURL)
+		}
+		byURL[ep.FileURL] = body
+	}
+
+	if len(st.All()) != 3 {
+		t.Fatalf("expected 3 episodes in store, got %d", len(st.All()))
+	}
+
+	for fileURL, wantBody := range byURL {
+		u, err := url.Parse(fileURL)
+		if err != nil {
+			t.Fatalf("parse FileURL %q: %v", fileURL, err)
+		}
+		req := httptest.NewRequest(http.MethodGet, u.RequestURI(), nil)
+		rec := httptest.NewRecorder()
+		srv.echo.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s returned status %d", u.RequestURI(), rec.Code)
+		}
+		if rec.Body.String() != wantBody {
+			t.Errorf("GET %s body = %q, want %q", u.RequestURI(), rec.Body.String(), wantBody)
+		}
+	}
+}
+
+func TestUploadWindowsPathAndSpecialCharacters(t *testing.T) {
+	contentDir := t.TempDir()
+	cfg := config.Config{
+		Port:        "8080",
+		StaticPath:  t.TempDir(),
+		ContentPath: contentDir,
+		BaseURL:     "http://localhost:8080",
+	}
+	st := store.New(t.TempDir())
+	srv := New(cfg, st, nil, nil)
+
+	code, ep := performMultipartUpload(t, srv, `C:\fakepath\my ep #1.mp3`, "special audio")
+	if code != http.StatusCreated {
+		t.Fatalf("expected status 201, got %d", code)
+	}
+	if ep.Title != "My Ep #1" {
+		t.Errorf("expected title 'My Ep #1', got %q", ep.Title)
+	}
+	wantURL := "http://localhost:8080/episodes/my%20ep%20%231.mp3"
+	if ep.FileURL != wantURL {
+		t.Errorf("expected FileURL %q, got %q", wantURL, ep.FileURL)
+	}
+
+	saved, err := os.ReadFile(filepath.Join(contentDir, "my ep #1.mp3"))
+	if err != nil {
+		t.Fatalf("read saved upload: %v", err)
+	}
+	if string(saved) != "special audio" {
+		t.Errorf("saved content = %q, want %q", saved, "special audio")
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/episodes/my%20ep%20%231.mp3", nil)
+	rec := httptest.NewRecorder()
+	srv.echo.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected status 200 for escaped URL, got %d", rec.Code)
+	}
+	if rec.Body.String() != "special audio" {
+		t.Errorf("expected served audio, got %q", rec.Body.String())
 	}
 }

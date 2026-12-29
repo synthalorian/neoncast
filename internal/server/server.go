@@ -6,6 +6,7 @@ import (
 	"io"
 	"io/fs"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -252,13 +253,11 @@ func (s *Server) handleUpload(c echo.Context) error {
 	}
 	defer src.Close()
 
-	filename := filepath.Base(file.Filename)
-	destPath := filepath.Join(s.cfg.ContentPath, filename)
-
-	// Avoid overwriting existing files
-	if _, err := os.Stat(destPath); err == nil {
-		filename = fmt.Sprintf("%d-%s", time.Now().Unix(), filename)
-		destPath = filepath.Join(s.cfg.ContentPath, filename)
+	filename := filepath.Base(strings.ReplaceAll(file.Filename, "\\", "/"))
+	if filename == "" || filename == "." {
+		return c.JSON(http.StatusBadRequest, map[string]string{
+			"error": "invalid file name",
+		})
 	}
 
 	if err := os.MkdirAll(s.cfg.ContentPath, 0755); err != nil {
@@ -267,17 +266,41 @@ func (s *Server) handleUpload(c echo.Context) error {
 		})
 	}
 
-	dst, err := os.Create(destPath)
-	if err != nil {
-		return c.JSON(http.StatusInternalServerError, map[string]string{
-			"error": "create destination file: " + err.Error(),
-		})
+	fileExt := filepath.Ext(filename)
+	baseName := strings.TrimSuffix(filename, fileExt)
+	var dst *os.File
+	var destPath string
+	for i := 0; ; i++ {
+		candidateName := filename
+		if i > 0 {
+			candidateName = fmt.Sprintf("%s-%d%s", baseName, i, fileExt)
+		}
+		candidatePath := filepath.Join(s.cfg.ContentPath, candidateName)
+		opened, openErr := os.OpenFile(candidatePath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0644)
+		if openErr == nil {
+			dst = opened
+			destPath = candidatePath
+			filename = candidateName
+			break
+		}
+		if !os.IsExist(openErr) {
+			return c.JSON(http.StatusInternalServerError, map[string]string{
+				"error": "create destination file: " + openErr.Error(),
+			})
+		}
 	}
-	defer dst.Close()
 
-	if _, err := io.Copy(dst, src); err != nil {
+	copyErr := func() error {
+		if _, err := io.Copy(dst, src); err != nil {
+			dst.Close()
+			return err
+		}
+		return dst.Close()
+	}()
+	if copyErr != nil {
+		os.Remove(destPath)
 		return c.JSON(http.StatusInternalServerError, map[string]string{
-			"error": "copy file: " + err.Error(),
+			"error": "copy file: " + copyErr.Error(),
 		})
 	}
 
@@ -294,6 +317,7 @@ func (s *Server) handleUpload(c echo.Context) error {
 
 	info, err := os.Stat(destPath)
 	if err != nil {
+		os.Remove(destPath)
 		return c.JSON(http.StatusInternalServerError, map[string]string{
 			"error": "stat file: " + err.Error(),
 		})
@@ -305,13 +329,14 @@ func (s *Server) handleUpload(c echo.Context) error {
 		GUID:       guid,
 		PubDate:    time.Now(),
 		Duration:   0,
-		FileURL:    fmt.Sprintf("%s/episodes/%s", s.cfg.BaseURL, filename),
+		FileURL:    fmt.Sprintf("%s/episodes/%s", strings.TrimRight(s.cfg.BaseURL, "/"), url.PathEscape(filename)),
 		FileLength: info.Size(),
 		FileType:   mimeType,
 		Explicit:   false,
 	}
 
 	if err := s.store.Add(ep); err != nil {
+		os.Remove(destPath)
 		return c.JSON(http.StatusConflict, map[string]string{
 			"error": err.Error(),
 		})
