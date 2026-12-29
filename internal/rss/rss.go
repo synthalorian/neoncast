@@ -110,6 +110,9 @@ func boolToExplicit(b bool) string {
 }
 
 func formatDuration(seconds int) string {
+	if seconds < 0 {
+		seconds = 0
+	}
 	h := seconds / 3600
 	m := (seconds % 3600) / 60
 	s := seconds % 60

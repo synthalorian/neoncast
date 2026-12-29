@@ -276,6 +276,7 @@ func TestFormatDuration(t *testing.T) {
 		expected string
 	}{
 		{0, "0:00"},
+		{-1, "0:00"},
 		{30, "0:30"},
 		{60, "1:00"},
 		{90, "1:30"},
