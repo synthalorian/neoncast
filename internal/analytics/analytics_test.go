@@ -1,11 +1,14 @@
 package analytics
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -254,6 +257,214 @@ func TestNormalizeClient(t *testing.T) {
 		got := normalizeClient(tt.ua)
 		if got != tt.expected {
 			t.Errorf("normalizeClient(%q) = %q, want %q", tt.ua, got, tt.expected)
+		}
+	}
+}
+
+func TestRecentNonPositiveLimit(t *testing.T) {
+	a := New(t.TempDir())
+	a.Record(DownloadEvent{EpisodeGUID: "ep-1"})
+	a.Record(DownloadEvent{EpisodeGUID: "ep-2"})
+
+	if got := a.Recent(0); len(got) != 0 {
+		t.Errorf("expected 0 events for limit 0, got %d", len(got))
+	}
+	if got := a.Recent(-5); len(got) != 0 {
+		t.Errorf("expected 0 events for negative limit, got %d", len(got))
+	}
+}
+
+func TestTrackPartialContent(t *testing.T) {
+	contentDir := t.TempDir()
+	st := store.New(t.TempDir())
+	if err := st.Add(models.Episode{
+		Title:   "Partial Episode",
+		GUID:    "partial-guid",
+		FileURL: "http://localhost:8080/episodes/partial.mp3",
+	}); err != nil {
+		t.Fatalf("add episode: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(contentDir, "partial.mp3"), []byte(strings.Repeat("x", 64)), 0644); err != nil {
+		t.Fatalf("write audio: %v", err)
+	}
+
+	an := New(t.TempDir())
+	t.Cleanup(an.saveWG.Wait)
+	e := echo.New()
+	e.Use(an.Track(st))
+	e.Static("/episodes", contentDir)
+
+	req := httptest.NewRequest(http.MethodGet, "/episodes/partial.mp3", nil)
+	req.Header.Set("Range", "bytes=0-9")
+	rec := httptest.NewRecorder()
+	e.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusPartialContent {
+		t.Fatalf("expected status 206, got %d", rec.Code)
+	}
+
+	events := an.Recent(10)
+	if len(events) != 1 {
+		t.Fatalf("expected 1 tracked event for partial content, got %d", len(events))
+	}
+	ev := events[0]
+	if ev.StatusCode != http.StatusPartialContent {
+		t.Errorf("expected status 206 in event, got %d", ev.StatusCode)
+	}
+	if ev.EpisodeGUID != "partial-guid" {
+		t.Errorf("expected GUID partial-guid, got %q", ev.EpisodeGUID)
+	}
+	if ev.EpisodeTitle != "Partial Episode" {
+		t.Errorf("expected title 'Partial Episode', got %q", ev.EpisodeTitle)
+	}
+}
+
+func TestTrackSkipsHeadRequests(t *testing.T) {
+	contentDir := t.TempDir()
+	st := store.New(t.TempDir())
+	if err := st.Add(models.Episode{
+		Title:   "Head Episode",
+		GUID:    "head-guid",
+		FileURL: "http://localhost:8080/episodes/head.mp3",
+	}); err != nil {
+		t.Fatalf("add episode: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(contentDir, "head.mp3"), []byte("audio data"), 0644); err != nil {
+		t.Fatalf("write audio: %v", err)
+	}
+
+	an := New(t.TempDir())
+	e := echo.New()
+	e.Use(an.Track(st))
+	e.Match([]string{http.MethodGet, http.MethodHead}, "/episodes/*", func(c echo.Context) error {
+		return c.String(http.StatusOK, "audio data")
+	})
+
+	req := httptest.NewRequest(http.MethodHead, "/episodes/head.mp3", nil)
+	rec := httptest.NewRecorder()
+	e.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected status 200, got %d", rec.Code)
+	}
+	if got := len(an.Recent(10)); got != 0 {
+		t.Errorf("expected HEAD requests not to be tracked, got %d events", got)
+	}
+}
+
+func TestTrackMatchesEscapedFileURL(t *testing.T) {
+	contentDir := t.TempDir()
+	st := store.New(t.TempDir())
+	if err := st.Add(models.Episode{
+		Title:   "Escaped Track",
+		GUID:    "escaped-guid",
+		FileURL: "https://podcast.example.com/episodes/my%20track%20%231.mp3",
+	}); err != nil {
+		t.Fatalf("add episode: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(contentDir, "my track #1.mp3"), []byte("audio data"), 0644); err != nil {
+		t.Fatalf("write audio: %v", err)
+	}
+
+	an := New(t.TempDir())
+	t.Cleanup(an.saveWG.Wait)
+	e := echo.New()
+	e.Use(an.Track(st))
+	e.Static("/episodes", contentDir)
+
+	req := httptest.NewRequest(http.MethodGet, "/episodes/my%20track%20%231.mp3", nil)
+	rec := httptest.NewRecorder()
+	e.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected status 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	events := an.Recent(10)
+	if len(events) != 1 {
+		t.Fatalf("expected 1 tracked event, got %d", len(events))
+	}
+	if events[0].EpisodeGUID != "escaped-guid" {
+		t.Errorf("expected GUID escaped-guid, got %q", events[0].EpisodeGUID)
+	}
+	if events[0].EpisodeTitle != "Escaped Track" {
+		t.Errorf("expected title 'Escaped Track', got %q", events[0].EpisodeTitle)
+	}
+}
+
+func TestConcurrentSaveDoesNotCorruptAnalyticsFile(t *testing.T) {
+	tmpDir := t.TempDir()
+	a := New(tmpDir)
+	for i := 0; i < 1500; i++ {
+		a.Record(DownloadEvent{
+			EpisodeGUID: fmt.Sprintf("ep-%d", i%10),
+			UserAgent:   strings.Repeat("ua", 20),
+			Timestamp:   time.Now(),
+		})
+	}
+	if err := a.Save(); err != nil {
+		t.Fatalf("initial save: %v", err)
+	}
+
+	stop := make(chan struct{})
+	readerDone := make(chan error, 1)
+	go func() {
+		for {
+			select {
+			case <-stop:
+				readerDone <- nil
+				return
+			default:
+			}
+			data, err := os.ReadFile(a.path)
+			if err == nil && !json.Valid(data) {
+				readerDone <- fmt.Errorf("read invalid analytics JSON of length %d", len(data))
+				return
+			}
+		}
+	}()
+
+	var wg sync.WaitGroup
+	saveErrs := make(chan error, 2)
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 30; j++ {
+				if err := a.Save(); err != nil {
+					saveErrs <- err
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	close(stop)
+	readerErr := <-readerDone
+	close(saveErrs)
+	for err := range saveErrs {
+		if err != nil {
+			t.Fatalf("save failed: %v", err)
+		}
+	}
+	if readerErr != nil {
+		t.Fatalf("reader observed corruption: %v", readerErr)
+	}
+
+	reloaded := New(tmpDir)
+	if err := reloaded.Load(); err != nil {
+		t.Fatalf("reload analytics: %v", err)
+	}
+	if got := reloaded.Summary().TotalDownloads; got != 1500 {
+		t.Errorf("expected 1500 reloaded events, got %d", got)
+	}
+
+	entries, err := os.ReadDir(tmpDir)
+	if err != nil {
+		t.Fatalf("read dir: %v", err)
+	}
+	for _, entry := range entries {
+		if entry.Name() != "analytics.json" {
+			t.Errorf("unexpected leftover file in analytics dir: %s", entry.Name())
 		}
 	}
 }

@@ -4,7 +4,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -32,6 +34,7 @@ type Analytics struct {
 	mu     sync.RWMutex
 	path   string
 	events []DownloadEvent
+	saveWG sync.WaitGroup
 }
 
 // New creates an Analytics instance.
@@ -60,14 +63,17 @@ func (a *Analytics) Load() error {
 		return fmt.Errorf("unmarshal analytics: %w", err)
 	}
 
+	if events == nil {
+		events = []DownloadEvent{}
+	}
 	a.events = events
 	return nil
 }
 
 // Save writes analytics data to disk.
 func (a *Analytics) Save() error {
-	a.mu.RLock()
-	defer a.mu.RUnlock()
+	a.mu.Lock()
+	defer a.mu.Unlock()
 
 	if err := os.MkdirAll(filepath.Dir(a.path), 0755); err != nil {
 		return fmt.Errorf("mkdir analytics: %w", err)
@@ -78,11 +84,50 @@ func (a *Analytics) Save() error {
 		return fmt.Errorf("marshal analytics: %w", err)
 	}
 
-	if err := os.WriteFile(a.path, data, 0644); err != nil {
+	if err := writeFileAtomic(a.path, data); err != nil {
 		return fmt.Errorf("write analytics: %w", err)
 	}
 
 	return nil
+}
+
+func writeFileAtomic(path string, data []byte) error {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, ".analytics-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Chmod(0644); err != nil {
+		tmp.Close()
+		os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		os.Remove(tmpName)
+		return err
+	}
+
+	var renameErr error
+	for i := 0; i < 10; i++ {
+		if renameErr = os.Rename(tmpName, path); renameErr == nil {
+			return nil
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	os.Remove(tmpName)
+	return renameErr
 }
 
 // Record adds a download event.
@@ -123,7 +168,7 @@ func (a *Analytics) Recent(limit int) []DownloadEvent {
 	a.mu.RLock()
 	defer a.mu.RUnlock()
 
-	if len(a.events) == 0 {
+	if limit <= 0 || len(a.events) == 0 {
 		return []DownloadEvent{}
 	}
 
@@ -149,8 +194,8 @@ type Summary struct {
 func (a *Analytics) Track(episodeStore *store.Store) echo.MiddlewareFunc {
 	return func(next echo.HandlerFunc) echo.HandlerFunc {
 		return func(c echo.Context) error {
-			path := c.Request().URL.Path
-			if !strings.HasPrefix(path, "/episodes/") {
+			reqPath := c.Request().URL.Path
+			if !strings.HasPrefix(reqPath, "/episodes/") || c.Request().Method != http.MethodGet {
 				return next(c)
 			}
 
@@ -158,17 +203,22 @@ func (a *Analytics) Track(episodeStore *store.Store) echo.MiddlewareFunc {
 			err := next(c)
 
 			status := c.Response().Status
-			if err == nil && status == http.StatusOK {
-				filename := filepath.Base(path)
+			if err == nil && (status == http.StatusOK || status == http.StatusPartialContent) {
+				if strings.HasSuffix(reqPath, "/") {
+					return err
+				}
+				filename := path.Base(reqPath)
 
 				// Look up episode by filename match on FileURL
 				var guid, title string
-				episodes := episodeStore.All()
-				for _, ep := range episodes {
-					if strings.HasSuffix(ep.FileURL, "/"+filename) {
-						guid = ep.GUID
-						title = ep.Title
-						break
+				if episodeStore != nil {
+					episodes := episodeStore.All()
+					for _, ep := range episodes {
+						if fileURLMatchesFilename(ep.FileURL, filename) {
+							guid = ep.GUID
+							title = ep.Title
+							break
+						}
 					}
 				}
 
@@ -185,7 +235,9 @@ func (a *Analytics) Track(episodeStore *store.Store) echo.MiddlewareFunc {
 
 				a.Record(event)
 				// Save asynchronously to avoid blocking the response
+				a.saveWG.Add(1)
 				go func() {
+					defer a.saveWG.Done()
 					if err := a.Save(); err != nil {
 						// Best effort; log but don't fail the request
 					}
@@ -195,6 +247,16 @@ func (a *Analytics) Track(episodeStore *store.Store) echo.MiddlewareFunc {
 			return err
 		}
 	}
+}
+
+func fileURLMatchesFilename(rawURL, filename string) bool {
+	if rawURL == "" || filename == "" {
+		return false
+	}
+	if u, err := url.Parse(rawURL); err == nil && path.Base(u.Path) == filename {
+		return true
+	}
+	return strings.HasSuffix(rawURL, "/"+filename)
 }
 
 // normalizeClient extracts a simplified client name from a User-Agent string.
