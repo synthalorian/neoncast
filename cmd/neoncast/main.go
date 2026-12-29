@@ -2,9 +2,11 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
+	"net/http"
 	"os"
 	"os/signal"
 	"syscall"
@@ -90,8 +92,12 @@ func main() {
 	fmt.Printf("watch directory: %s\n", cfg.WatchPath)
 	fmt.Printf("content directory: %s\n", cfg.ContentPath)
 
-	if err := srv.Start(); err != nil {
+	if err := srv.Start(); isFatalServerError(err) {
 		fmt.Fprintf(os.Stderr, "server error: %v\n", err)
 		os.Exit(1)
 	}
+}
+
+func isFatalServerError(err error) bool {
+	return err != nil && !errors.Is(err, http.ErrServerClosed)
 }
