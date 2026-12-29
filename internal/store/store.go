@@ -5,12 +5,16 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"neoncast/internal/models"
 )
+
+var guidCounter atomic.Uint64
 
 // Store manages episode persistence with JSON-backed storage.
 type Store struct {
@@ -45,14 +49,18 @@ func (s *Store) Load() error {
 		return fmt.Errorf("unmarshal store: %w", err)
 	}
 
+	if episodes == nil {
+		episodes = []models.Episode{}
+	}
 	s.episodes = episodes
+	s.sortByDateDesc()
 	return nil
 }
 
 // Save writes episodes to disk.
 func (s *Store) Save() error {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
 
 	if err := os.MkdirAll(filepath.Dir(s.path), 0755); err != nil {
 		return fmt.Errorf("mkdir store: %w", err)
@@ -63,11 +71,50 @@ func (s *Store) Save() error {
 		return fmt.Errorf("marshal store: %w", err)
 	}
 
-	if err := os.WriteFile(s.path, data, 0644); err != nil {
+	if err := writeFileAtomic(s.path, data); err != nil {
 		return fmt.Errorf("write store: %w", err)
 	}
 
 	return nil
+}
+
+func writeFileAtomic(path string, data []byte) error {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, ".episodes-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Chmod(0644); err != nil {
+		tmp.Close()
+		os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		os.Remove(tmpName)
+		return err
+	}
+
+	var renameErr error
+	for i := 0; i < 10; i++ {
+		if renameErr = os.Rename(tmpName, path); renameErr == nil {
+			return nil
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	os.Remove(tmpName)
+	return renameErr
 }
 
 // All returns episodes sorted by pub date descending.
@@ -154,13 +201,9 @@ func (s *Store) Has(guid string) bool {
 }
 
 func (s *Store) sortByDateDesc() {
-	for i := 0; i < len(s.episodes); i++ {
-		for j := i + 1; j < len(s.episodes); j++ {
-			if s.episodes[i].PubDate.Before(s.episodes[j].PubDate) {
-				s.episodes[i], s.episodes[j] = s.episodes[j], s.episodes[i]
-			}
-		}
-	}
+	sort.SliceStable(s.episodes, func(i, j int) bool {
+		return s.episodes[i].PubDate.After(s.episodes[j].PubDate)
+	})
 }
 
 // FileToTitle converts a filename like "my-episode.mp3" to "My Episode".
@@ -182,7 +225,8 @@ func FileToTitle(name string) string {
 
 // GenerateGUID creates a GUID from filename and timestamp.
 func GenerateGUID(filename string) string {
-	timestamp := time.Now().UTC().Format("20060102-150405")
+	now := time.Now().UTC()
 	base := strings.TrimSuffix(filename, filepath.Ext(filename))
-	return fmt.Sprintf("%s-%s", base, timestamp)
+	seq := guidCounter.Add(1)
+	return fmt.Sprintf("%s-%s-%09d-%d", base, now.Format("20060102-150405"), now.Nanosecond(), seq)
 }

@@ -1,9 +1,12 @@
 package store
 
 import (
+	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -198,5 +201,147 @@ func TestGenerateGUID(t *testing.T) {
 
 	if !strings.Contains(guid1, "test-") {
 		t.Errorf("expected GUID to contain 'test-', got %s", guid1)
+	}
+}
+
+func TestLoadSortsByDateDesc(t *testing.T) {
+	tmpDir := t.TempDir()
+	eps := []models.Episode{
+		{GUID: "oldest", PubDate: time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)},
+		{GUID: "newest", PubDate: time.Date(2024, 3, 1, 0, 0, 0, 0, time.UTC)},
+		{GUID: "middle", PubDate: time.Date(2024, 2, 1, 0, 0, 0, 0, time.UTC)},
+	}
+	data, err := json.Marshal(eps)
+	if err != nil {
+		t.Fatalf("marshal episodes: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(tmpDir, "episodes.json"), data, 0644); err != nil {
+		t.Fatalf("write store file: %v", err)
+	}
+
+	s := New(tmpDir)
+	if err := s.Load(); err != nil {
+		t.Fatalf("load store: %v", err)
+	}
+
+	got := s.All()
+	if len(got) != 3 {
+		t.Fatalf("expected 3 episodes, got %d", len(got))
+	}
+	wantOrder := []string{"newest", "middle", "oldest"}
+	for i, want := range wantOrder {
+		if got[i].GUID != want {
+			t.Errorf("position %d: expected %s, got %s", i, want, got[i].GUID)
+		}
+	}
+}
+
+func TestGenerateGUIDUnique(t *testing.T) {
+	seen := make(map[string]bool)
+	names := []string{"episode.mp3", "episode.wav", "episode.m4a"}
+	for i := 0; i < 1000; i++ {
+		for _, name := range names {
+			guid := GenerateGUID(name)
+			if guid == "" {
+				t.Fatal("expected non-empty GUID")
+			}
+			if seen[guid] {
+				t.Fatalf("duplicate GUID generated: %s", guid)
+			}
+			seen[guid] = true
+		}
+	}
+}
+
+func TestConcurrentSaveDoesNotWriteCorruptJSON(t *testing.T) {
+	tmpDir := t.TempDir()
+
+	sBig := New(tmpDir)
+	sSmall := New(tmpDir)
+	for i := 0; i < 1000; i++ {
+		ep := models.Episode{
+			GUID:        fmt.Sprintf("big-%d", i),
+			Description: strings.Repeat("a", 1024),
+			PubDate:     time.Now(),
+		}
+		if err := sBig.Add(ep); err != nil {
+			t.Fatalf("add big episode: %v", err)
+		}
+	}
+	if err := sSmall.Add(models.Episode{GUID: "small", PubDate: time.Now()}); err != nil {
+		t.Fatalf("add small episode: %v", err)
+	}
+	if err := sBig.Save(); err != nil {
+		t.Fatalf("initial save: %v", err)
+	}
+
+	stopReaders := make(chan struct{})
+	readerDone := make(chan error, 1)
+	go func() {
+		for {
+			select {
+			case <-stopReaders:
+				readerDone <- nil
+				return
+			default:
+			}
+			data, err := os.ReadFile(sBig.path)
+			if err == nil && !json.Valid(data) {
+				readerDone <- fmt.Errorf("read invalid JSON of length %d during concurrent Save", len(data))
+				return
+			}
+		}
+	}()
+
+	var wg sync.WaitGroup
+	saveErrs := make(chan error, 4)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 30; i++ {
+			if err := sBig.Save(); err != nil {
+				saveErrs <- err
+				return
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 60; i++ {
+			if err := sSmall.Save(); err != nil {
+				saveErrs <- err
+				return
+			}
+		}
+	}()
+	wg.Wait()
+	close(stopReaders)
+	readerErr := <-readerDone
+	close(saveErrs)
+	for err := range saveErrs {
+		if err != nil {
+			t.Fatalf("save failed: %v", err)
+		}
+	}
+	if readerErr != nil {
+		t.Fatalf("reader observed corruption: %v", readerErr)
+	}
+
+	finalData, err := os.ReadFile(sBig.path)
+	if err != nil {
+		t.Fatalf("read final store: %v", err)
+	}
+	if !json.Valid(finalData) {
+		t.Fatal("final store file is not valid JSON")
+	}
+
+	entries, err := os.ReadDir(tmpDir)
+	if err != nil {
+		t.Fatalf("read dir: %v", err)
+	}
+	for _, entry := range entries {
+		if entry.Name() != "episodes.json" {
+			t.Errorf("unexpected leftover file in store dir: %s", entry.Name())
+		}
 	}
 }
