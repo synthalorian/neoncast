@@ -29,14 +29,17 @@ func New(hubs []string, feedURL string) *Publisher {
 func NewWithClient(hubs []string, feedURL string, client *http.Client) *Publisher {
 	filtered := make([]string, 0, len(hubs))
 	for _, h := range hubs {
-		if strings.TrimSpace(h) != "" {
+		if h = strings.TrimSpace(h); h != "" {
 			filtered = append(filtered, h)
 		}
+	}
+	if client == nil {
+		client = &http.Client{Timeout: 30 * time.Second}
 	}
 	return &Publisher{
 		client:  client,
 		hubs:    filtered,
-		feedURL: feedURL,
+		feedURL: strings.TrimSpace(feedURL),
 	}
 }
 

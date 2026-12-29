@@ -105,3 +105,37 @@ func TestPublishEmptyHubsFiltered(t *testing.T) {
 		t.Fatalf("expected no error when all hubs are empty, got %v", err)
 	}
 }
+
+func TestPublishTrimsHubURLs(t *testing.T) {
+	var count atomic.Int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		count.Add(1)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer ts.Close()
+
+	pub := New([]string{" \t" + ts.URL + " \r\n", "   "}, "http://example.com/feed")
+	if err := pub.Publish(context.Background()); err != nil {
+		t.Fatalf("expected padded hub URL to be trimmed and publish to succeed, got %v", err)
+	}
+	if got := count.Load(); got != 1 {
+		t.Errorf("expected 1 hub call, got %d", got)
+	}
+}
+
+func TestNewWithNilClientUsesDefault(t *testing.T) {
+	var count atomic.Int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		count.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer ts.Close()
+
+	pub := NewWithClient([]string{ts.URL}, "http://example.com/feed", nil)
+	if err := pub.Publish(context.Background()); err != nil {
+		t.Fatalf("expected default client to be used when nil client passed, got %v", err)
+	}
+	if got := count.Load(); got != 1 {
+		t.Errorf("expected 1 hub call, got %d", got)
+	}
+}
