@@ -3,7 +3,9 @@ package ingest
 import (
 	"context"
 	"fmt"
+	"io"
 	"log"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -52,6 +54,9 @@ func (p *Pipeline) process(path string) error {
 	if err != nil {
 		return fmt.Errorf("stat file: %w", err)
 	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("not a regular file: %s", path)
+	}
 
 	filename := filepath.Base(path)
 	ext := strings.ToLower(filepath.Ext(filename))
@@ -82,7 +87,7 @@ func (p *Pipeline) process(path string) error {
 			return nil
 		}
 		// Different size, use a unique filename
-		destPath = filepath.Join(p.contentPath, fmt.Sprintf("%d-%s", time.Now().Unix(), filename))
+		destPath = uniqueDestPath(p.contentPath, filename)
 	}
 
 	if err := copyFile(path, destPath); err != nil {
@@ -96,14 +101,14 @@ func (p *Pipeline) process(path string) error {
 		GUID:       guid,
 		PubDate:    time.Now(),
 		Duration:   0, // Phase 4 will extract real duration
-		FileURL:    fmt.Sprintf("%s/episodes/%s", p.baseURL, filepath.Base(destPath)),
+		FileURL:    fmt.Sprintf("%s/episodes/%s", p.baseURL, url.PathEscape(filepath.Base(destPath))),
 		FileLength: info.Size(),
 		FileType:   mimeType,
 		Explicit:   false,
 	}
 
 	// Try to extract description from a sidecar file
-	sidecarPath := strings.TrimSuffix(path, ext) + ".txt"
+	sidecarPath := strings.TrimSuffix(path, filepath.Ext(path)) + ".txt"
 	if data, err := os.ReadFile(sidecarPath); err == nil {
 		ep.Description = strings.TrimSpace(string(data))
 	}
@@ -128,6 +133,18 @@ func (p *Pipeline) notifyHubs() {
 	go p.publisher.Publish(context.Background())
 }
 
+func uniqueDestPath(dir, filename string) string {
+	ext := filepath.Ext(filename)
+	base := strings.TrimSuffix(filename, ext)
+	candidate := filepath.Join(dir, filename)
+	for i := 1; ; i++ {
+		if _, err := os.Stat(candidate); os.IsNotExist(err) {
+			return candidate
+		}
+		candidate = filepath.Join(dir, fmt.Sprintf("%s-%d%s", base, i, ext))
+	}
+}
+
 func copyFile(src, dst string) error {
 	in, err := os.Open(src)
 	if err != nil {
@@ -139,20 +156,20 @@ func copyFile(src, dst string) error {
 	if err != nil {
 		return err
 	}
-	defer out.Close()
 
-	buf := make([]byte, 32*1024)
-	for {
-		n, err := in.Read(buf)
-		if n > 0 {
-			if _, werr := out.Write(buf[:n]); werr != nil {
-				return werr
-			}
-		}
-		if err != nil {
-			break
-		}
+	_, copyErr := io.Copy(out, in)
+	if copyErr == nil {
+		copyErr = out.Sync()
+	}
+	closeErr := out.Close()
+	if copyErr != nil {
+		os.Remove(dst)
+		return copyErr
+	}
+	if closeErr != nil {
+		os.Remove(dst)
+		return closeErr
 	}
 
-	return out.Sync()
+	return nil
 }
