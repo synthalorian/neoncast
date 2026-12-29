@@ -48,6 +48,19 @@ func TestStartAndStop(t *testing.T) {
 	}
 }
 
+func TestStopTwice(t *testing.T) {
+	w := New(t.TempDir(), &testHandler{})
+	if err := w.Start(); err != nil {
+		t.Fatalf("start watcher: %v", err)
+	}
+	if err := w.Stop(); err != nil {
+		t.Fatalf("stop watcher: %v", err)
+	}
+	if err := w.Stop(); err != nil {
+		t.Fatalf("stop watcher again: %v", err)
+	}
+}
+
 func TestScanExisting(t *testing.T) {
 	tmpDir := t.TempDir()
 

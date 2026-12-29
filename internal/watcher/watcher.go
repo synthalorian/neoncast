@@ -27,6 +27,7 @@ type Watcher struct {
 	handler   Handler
 	watcher   *fsnotify.Watcher
 	stop      chan struct{}
+	stopOnce  sync.Once
 	wg        sync.WaitGroup
 	seenFiles sync.Map // deduplication for rapid events
 }
@@ -70,10 +71,12 @@ func (w *Watcher) Start() error {
 
 // Stop shuts down the watcher gracefully.
 func (w *Watcher) Stop() error {
-	close(w.stop)
-	if w.watcher != nil {
-		w.watcher.Close()
-	}
+	w.stopOnce.Do(func() {
+		close(w.stop)
+		if w.watcher != nil {
+			w.watcher.Close()
+		}
+	})
 	w.wg.Wait()
 	return nil
 }
