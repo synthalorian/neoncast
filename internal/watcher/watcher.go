@@ -147,7 +147,7 @@ func (w *Watcher) scanDir(dir string) error {
 			continue
 		}
 		if isAudioFile(path) {
-			w.handler.Handle(path)
+			w.handlePath(path)
 		}
 	}
 

@@ -77,6 +77,27 @@ func TestScanExisting(t *testing.T) {
 	}
 }
 
+func TestScanDirDeduplicatesHandledFiles(t *testing.T) {
+	tmpDir := t.TempDir()
+	testFile := filepath.Join(tmpDir, "episode.mp3")
+	if err := os.WriteFile(testFile, []byte("audio"), 0644); err != nil {
+		t.Fatalf("create test file: %v", err)
+	}
+
+	h := &testHandler{}
+	w := New(tmpDir, h)
+	if err := w.scanDir(tmpDir); err != nil {
+		t.Fatalf("scan directory: %v", err)
+	}
+	w.handlePath(testFile)
+
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.called != 1 {
+		t.Errorf("expected 1 call, got %d", h.called)
+	}
+}
+
 func TestWatchNewFile(t *testing.T) {
 	tmpDir := t.TempDir()
 
